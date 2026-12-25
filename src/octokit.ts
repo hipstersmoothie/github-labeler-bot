@@ -26,3 +26,37 @@ export const octokit = new MyOctokit({
     },
   },
 });
+
+// Used when GitHub rejects GITHUB_TOKEN. Everything the bot reads is public, so
+// it can keep working (at a lower rate limit) until the token is replaced.
+const unauthenticatedOctokit = new MyOctokit({
+  throttle: {
+    // Fail straight away, the unauthenticated quota can take an hour to reset
+    onRateLimit: () => false,
+    onSecondaryRateLimit: () => false,
+  },
+});
+
+octokit.hook.wrap("request", async (request, options) => {
+  try {
+    return await request(options);
+  } catch (err) {
+    const status = (err as { status?: number }).status;
+
+    if (status !== 401 || options.method !== "GET") {
+      throw err;
+    }
+
+    octokit.log.error(
+      "GitHub rejected GITHUB_TOKEN, it has probably expired or been revoked. Falling back to unauthenticated requests until it is replaced."
+    );
+
+    // options.request.hook points back at this client, so it has to be dropped
+    // or the retry would be sent with the same bad token
+    const { hook: _hook, ...requestOptions } = options.request ?? {};
+    return unauthenticatedOctokit.request({
+      ...options,
+      request: requestOptions,
+    });
+  }
+});
