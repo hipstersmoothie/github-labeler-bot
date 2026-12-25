@@ -16,7 +16,7 @@ import {
   getStoredSession,
   setStoredSession,
 } from "./label-server.js";
-import { DID, HANDLE } from "./constants.js";
+import { COUNT_COMMITS, DID, HANDLE } from "./constants.js";
 
 const SUCCESS_MESSAGE = "Success! We've verified your GitHub account.";
 
@@ -304,9 +304,9 @@ async function addRepoLabelForUser(
   if (!contributed) {
     log("No contributions found for", githubUsername, "on", repoName);
     await conversation.sendMessage({
-      text: dedent`
-        You have not merged any PRs to the repo so we cannot add the label.
-      `,
+      text: COUNT_COMMITS
+        ? "We couldn't find any merged PRs or commits by you in the repo so we cannot add the label. Commits must be on the default branch and linked to your GitHub account."
+        : "You have not merged any PRs to the repo so we cannot add the label.",
     });
     return;
   }

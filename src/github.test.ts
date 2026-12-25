@@ -99,6 +99,41 @@ test("falls back to the contributor list, even with a rejected token", async () 
   assert.equal(await hasContributed(repo, "someone-else"), false);
 });
 
+// No merged PRs, not a top contributor
+const respondWithCommits =
+  (status: number, commits: unknown) =>
+  ({ path }: Call): [number, unknown] => {
+    if (path === "/search/issues") return [200, { total_count: 0, items: [] }];
+    if (path === "/repos/org/new-name/commits") return [status, commits];
+    return [200, []];
+  };
+
+test("counts commits by default, unless disabled", async () => {
+  respond = respondWithCommits(200, [{ author: { login: "Octocat" } }]);
+
+  assert.equal(await hasContributed(repo, "octocat", false), false);
+  assert.equal(
+    calls.some((c) => c.path.endsWith("/commits")),
+    false
+  );
+  assert.equal(await hasContributed(repo, "octocat"), true);
+});
+
+test("ignores commits that aren't linked to the user's account", async () => {
+  respond = respondWithCommits(200, [
+    { author: null },
+    { author: { login: "someone-else" } },
+  ]);
+
+  assert.equal(await hasContributed(repo, "octocat", true), false);
+});
+
+test("treats an empty repo as having no commits", async () => {
+  respond = respondWithCommits(409, { message: "Git Repository is empty." });
+
+  assert.equal(await hasContributed(repo, "octocat", true), false);
+});
+
 test("surfaces API failures instead of reporting no contributions", async () => {
   respond = ({ path }) =>
     path === "/search/issues"
