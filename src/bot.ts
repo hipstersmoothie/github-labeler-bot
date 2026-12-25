@@ -9,6 +9,7 @@ import {
 import dedent from "dedent";
 import { to } from "await-to-js";
 import { octokit } from "./octokit.js";
+import { hasContributed } from "./github.js";
 import {
   addUserLabel,
   clearUserLabels,
@@ -249,53 +250,6 @@ async function addRepoLabelForUser(
     return;
   }
 
-  const [searchErr, mergedPrs] = await to(
-    octokit.search.issuesAndPullRequests({
-      q: `repo:${input} author:${githubUsername} is:merged`,
-    })
-  );
-
-  if (searchErr) {
-    log("GitHub search error for", input, searchErr);
-    await conversation.sendMessage({
-      text: dedent`
-        Something went wrong searching GitHub for merged PRs. Please try again.
-      `,
-    });
-    return;
-  }
-
-  if (mergedPrs.data.items.length === 0) {
-    try {
-      // As a last ditch effort, check if the user is a contributor to the repo via the public API
-      // We don't use the public API otherwise because there is no filtering.
-      const res = await fetch(
-        `https://api.github.com/repos/${input}/contributors?per_page=100`,
-        {
-          headers: {
-            Authorization: `token ${process.env.GITHUB_TOKEN}`,
-          },
-        }
-      );
-      const contributorList: { login: string }[] = await res.json();
-      const isTopContributor = contributorList.some(
-        (c) => c.login === githubUsername
-      );
-
-      if (!isTopContributor) {
-        throw new Error("You aren't a contributor to the repo");
-      }
-    } catch (err) {
-      log("Contributor check failed for", githubUsername, "on", input, err);
-      await conversation.sendMessage({
-        text: dedent`
-          You have not merged any PRs to the repo so we cannot add the label.
-        `,
-      });
-      return;
-    }
-  }
-
   const [repoErr, targetRepo] = await to(
     octokit.repos.get({
       owner: org,
@@ -305,6 +259,14 @@ async function addRepoLabelForUser(
 
   if (repoErr) {
     log("GitHub repo fetch error for", input, repoErr);
+
+    if ("status" in repoErr && repoErr.status === 404) {
+      await conversation.sendMessage({
+        text: `Could not find the repo ${input}. Check the spelling, and that the repo is public.`,
+      });
+      return;
+    }
+
     await conversation.sendMessage({
       text: dedent`
           Something went wrong. ${repoErr.message}
@@ -313,8 +275,44 @@ async function addRepoLabelForUser(
     return;
   }
 
+  // The repo might have been renamed. repos.get follows the redirect but search
+  // doesn't, so use the current name from here on.
+  const repoName = targetRepo.data.full_name;
+
+  const [searchErr, contributed] = await to(
+    hasContributed(targetRepo.data, githubUsername)
+  );
+
+  if (searchErr) {
+    log("GitHub contribution check error for", repoName, searchErr);
+
+    if ("status" in searchErr && searchErr.status === 422) {
+      await conversation.sendMessage({
+        text: `GitHub wouldn't let us search for PRs by ${githubUsername}. Check that your GitHub profile is public and send "github: your-username" again.`,
+      });
+      return;
+    }
+
+    await conversation.sendMessage({
+      text: dedent`
+        Something went wrong searching GitHub for merged PRs. Please try again.
+      `,
+    });
+    return;
+  }
+
+  if (!contributed) {
+    log("No contributions found for", githubUsername, "on", repoName);
+    await conversation.sendMessage({
+      text: dedent`
+        You have not merged any PRs to the repo so we cannot add the label.
+      `,
+    });
+    return;
+  }
+
   const didAdd = await addUserLabel(message.senderDid, {
-    name: input,
+    name: repoName,
     description: dedent`
         ${targetRepo?.data.description || ""}
         ${targetRepo.data.html_url}
@@ -322,11 +320,11 @@ async function addRepoLabelForUser(
   });
 
   if (didAdd) {
-    log("Added label", input, "for", message.senderDid);
-    const ownership = org === githubUsername ? "You own" : "You contributed to";
+    log("Added label", repoName, "for", message.senderDid);
+    const ownership = targetRepo.data.owner.login === githubUsername ? "You own" : "You contributed to";
     await conversation.sendMessage({
       text: dedent`
-        Success! ${ownership} ${input}. And qualified for the label.
+        Success! ${ownership} ${repoName}. And qualified for the label.
         
         > Note: It can take a few minutes for the label to be appear.
       `,
