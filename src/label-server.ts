@@ -4,6 +4,7 @@ import {
 } from "@skyware/labeler/scripts";
 import { DID, PORT, MAXLABELS, SIGNING_KEY } from "./constants.js";
 import { LabelerServer } from "@skyware/labeler";
+import { resolveIdentifier } from "./identifier.js";
 
 const log = (msg: string, ...args: unknown[]) =>
   console.log(`[${new Date().toISOString()}] [labeler] ${msg}`, ...args);
@@ -37,49 +38,15 @@ interface LabelRow {
   neg: boolean | number;
 }
 
-const numbers = [
-  "zero",
-  "one",
-  "two",
-  "three",
-  "four",
-  "five",
-  "six",
-  "seven",
-  "eight",
-  "nine",
-];
-
-function getIdentifier(name: string) {
-  // GitHub allows [A-Za-z0-9_.-]+ but bsky only supports ^[a-z-]+$
-  let identifier = name
-    // Replace the / in org/repo
-    .replace("/", "-")
-    // Replace _ and . with -
-    .replaceAll("_", "-")
-    .replaceAll(".", "-")
-    // Convert to lowercase
-    .toLowerCase();
-
-  // replace numbers with the corresponding string representation
-  for (let i = 0; i < numbers.length; i++) {
-    const number = numbers[i];
-
-    if (number && identifier.includes(`${i}`)) {
-      identifier = identifier.replaceAll(`${i}`, number);
-    }
-  }
-
-  return identifier;
-}
-
+/** Make sure a repo has a label definition, and get its identifier */
 async function createLabel({ name, description }: Label) {
-  const identifier = getIdentifier(name);
   const currentLabels = (await getLabelerLabelDefinitions(credentials)) || [];
 
-  if (currentLabels.find((label) => label.identifier === identifier)) {
+  const { identifier, exists } = resolveIdentifier(name, currentLabels);
+
+  if (exists) {
     log("Label already exists:", identifier);
-    return;
+    return identifier;
   }
 
   await setLabelerLabelDefinitions(credentials, [
@@ -94,10 +61,10 @@ async function createLabel({ name, description }: Label) {
     },
   ]);
   log("Created label definition:", identifier);
+  return identifier;
 }
 
 export const addUserLabel = async (did: string, label: Label) => {
-  const identifier = getIdentifier(label.name);
   // Get the current labels for the did
   const result = await server.db.execute({
     sql: "SELECT * FROM labels WHERE uri = ?",
@@ -105,7 +72,7 @@ export const addUserLabel = async (did: string, label: Label) => {
   });
   const rows = result.rows as unknown as LabelRow[];
 
-  await createLabel(label);
+  const identifier = await createLabel(label);
 
   // make a set of the current labels
   const labels = rows.reduce((set, label) => {

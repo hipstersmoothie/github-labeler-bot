@@ -61,5 +61,7 @@ export async function hasContributed(
   });
 
   // GitHub responds with an empty body if the repo has no commits
-  return (contributors.data || []).some((c) => c.login === username);
+  return (contributors.data || []).some(
+    (c) => c.login?.toLowerCase() === username.toLowerCase()
+  );
 }

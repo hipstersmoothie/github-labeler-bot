@@ -2,7 +2,6 @@ import {
   Bot,
   ChatMessage,
   Conversation,
-  DeletedChatMessage,
   IncomingChatPreference,
   Labeler,
 } from "@skyware/bot";
@@ -11,14 +10,19 @@ import { to } from "await-to-js";
 import { octokit } from "./octokit.js";
 import { hasContributed } from "./github.js";
 import {
+  type AccountCheck,
+  checkGithubAccount,
+  findClaimedUsername,
+  parseGithubUsername,
+  SUCCESS_MESSAGE,
+} from "./verify.js";
+import {
   addUserLabel,
   clearUserLabels,
   getStoredSession,
   setStoredSession,
 } from "./label-server.js";
 import { COUNT_COMMITS, DID, HANDLE } from "./constants.js";
-
-const SUCCESS_MESSAGE = "Success! We've verified your GitHub account.";
 
 const log = (msg: string, ...args: unknown[]) =>
   console.log(`[${new Date().toISOString()}] ${msg}`, ...args);
@@ -95,76 +99,58 @@ bot.on("like", async ({ subject, user }) => {
   });
 });
 
+function getCheckFailureMessage(
+  check: Exclude<AccountCheck, { status: "verified" }>
+) {
+  switch (check.status) {
+    case "github-error":
+      return "Something went wrong getting your social accounts. Please try again.";
+    case "no-bluesky":
+      return dedent`
+        You must list your Bluesky handle in your GitHub profile.
+
+        When you edit your profile, make sure to use the special Bluesky field!
+      `;
+    case "profile-error":
+      return "Couldn't find your Bluesky profile.";
+    case "mismatch":
+      return "The account you're sending the message from is not the same as the account listed in your GitHub profile.";
+  }
+}
+
+/** Check that the sender owns the GitHub account, and tell them if they don't */
+async function confirmGithubAccount(
+  username: string,
+  message: ChatMessage,
+  conversation: Conversation
+) {
+  const check = await checkGithubAccount(bot, username, message.senderDid);
+
+  if (check.status === "verified") {
+    return true;
+  }
+
+  log("GitHub check failed for", message.senderDid, "as", username, check);
+  await conversation.sendMessage({ text: getCheckFailureMessage(check) });
+  return false;
+}
+
 async function verifyUser(message: ChatMessage, conversation: Conversation) {
-  const username = (message.text.split(":")[1] || "").trim();
+  const username = parseGithubUsername(message.text);
   log("Verifying GitHub user:", username, "from", message.senderDid);
 
   if (!username) {
     await conversation.sendMessage({
-      text: dedent`
-        You must provide a GitHub username.
-      `,
+      text: "You must provide a valid GitHub username.",
     });
     return;
   }
 
-  const [socialErr, socials] = await to(
-    octokit.users.listSocialAccountsForUser({ username })
-  );
-
-  if (socialErr) {
-    log("GitHub API error fetching socials for", username, socialErr);
-    await conversation.sendMessage({
-      text: dedent`
-        Something went wrong getting your social accounts. Please try again.
-      `,
-    });
+  if (!(await confirmGithubAccount(username, message, conversation))) {
     return;
   }
 
-  const listedBlueskyHandle = socials.data.find(
-    (account) => account.provider === "bluesky"
-  );
-
-  if (!listedBlueskyHandle) {
-    log("User", username, "has no Bluesky in GitHub profile");
-    await conversation.sendMessage({
-      text: dedent`
-        You must list your Bluesky handle in your GitHub profile.
-
-        When you edit your profile, make sure to use the special Bluesky field!
-      `,
-    });
-    return;
-  }
-
-  const [profileErr, profile] = await to(
-    bot.getProfile(
-      listedBlueskyHandle.url.replace("https://bsky.app/profile/", "")
-    )
-  );
-
-  if (profileErr) {
-    log("Could not fetch Bluesky profile for", username, profileErr);
-    await conversation.sendMessage({
-      text: dedent`
-        Couldn't find your Bluesky profile.
-      `,
-    });
-    return;
-  }
-
-  if (profile.did !== message.senderDid) {
-    log("DID mismatch:", profile.did, "!=", message.senderDid);
-    await conversation.sendMessage({
-      text: dedent`
-        The account your sending the message from is not the same as the account you listed in your GitHub profile.
-      `,
-    });
-    return;
-  }
-
-  log("Verified", username, "->", profile.did);
+  log("Verified", username, "->", message.senderDid);
   await conversation.sendMessage({
     text: dedent`
       ${SUCCESS_MESSAGE}
@@ -178,58 +164,25 @@ async function verifyUser(message: ChatMessage, conversation: Conversation) {
   });
 }
 
-async function findGithubUsername(conversation: Conversation) {
-  let cursor: string | undefined | null = null;
-  let messages: Array<ChatMessage | DeletedChatMessage> = [];
-  let confirmMessageIndex = -1;
-
-  while (confirmMessageIndex === -1 && cursor !== undefined) {
-    ({ messages, cursor } = await conversation.getMessages(
-      cursor || undefined
-    ));
-
-    confirmMessageIndex = messages.findIndex(
-      (message) =>
-        message instanceof ChatMessage &&
-        message.text.startsWith(SUCCESS_MESSAGE)
-    );
-  }
-
-  if (confirmMessageIndex !== -1) {
-    let previousMessage = messages[confirmMessageIndex + 1];
-
-    // If the success message is the last message, we need to fetch more
-    if (!previousMessage) {
-      ({ messages, cursor } = await conversation.getMessages(
-        cursor || undefined
-      ));
-      previousMessage = messages[0];
-    }
-
-    if (!previousMessage || !(previousMessage instanceof ChatMessage)) {
-      await conversation.sendMessage({
-        text: dedent`
-          Something went wrong. Please try again.
-        `,
-      });
-      return;
-    }
-
-    return (previousMessage.text.split(":")[1] || "").trim();
-  }
-}
-
 async function addRepoLabelForUser(
   message: ChatMessage,
   conversation: Conversation
 ) {
-  const githubUsername = await findGithubUsername(conversation);
+  const githubUsername = await findClaimedUsername(conversation, {
+    botDid: DID,
+    userDid: message.senderDid,
+  });
   log("Adding repo label for", message.senderDid, "github:", githubUsername);
 
   if (!githubUsername) {
     await conversation.sendMessage({
-      text: "Could not find your GitHub username. Please try again.",
+      text: 'Could not find your GitHub username. Please send "github: your-username" first.',
     });
+    return;
+  }
+
+  // The username comes from the chat history, so check that it's really theirs
+  if (!(await confirmGithubAccount(githubUsername, message, conversation))) {
     return;
   }
 
@@ -257,16 +210,21 @@ async function addRepoLabelForUser(
     })
   );
 
+  // Our token might be able to see private repos, don't reveal that they exist
+  if (
+    repoErr
+      ? "status" in repoErr && repoErr.status === 404
+      : targetRepo.data.private
+  ) {
+    log("Repo not found or private:", input);
+    await conversation.sendMessage({
+      text: `Could not find the repo ${input}. Check the spelling, and that the repo is public.`,
+    });
+    return;
+  }
+
   if (repoErr) {
     log("GitHub repo fetch error for", input, repoErr);
-
-    if ("status" in repoErr && repoErr.status === 404) {
-      await conversation.sendMessage({
-        text: `Could not find the repo ${input}. Check the spelling, and that the repo is public.`,
-      });
-      return;
-    }
-
     await conversation.sendMessage({
       text: dedent`
           Something went wrong. ${repoErr.message}
@@ -321,7 +279,9 @@ async function addRepoLabelForUser(
 
   if (didAdd) {
     log("Added label", repoName, "for", message.senderDid);
-    const ownership = targetRepo.data.owner.login === githubUsername ? "You own" : "You contributed to";
+    const isOwner =
+      targetRepo.data.owner.login.toLowerCase() === githubUsername.toLowerCase();
+    const ownership = isOwner ? "You own" : "You contributed to";
     await conversation.sendMessage({
       text: dedent`
         Success! ${ownership} ${repoName}. And qualified for the label.
