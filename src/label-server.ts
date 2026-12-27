@@ -5,6 +5,7 @@ import {
 import { DID, PORT, MAXLABELS, SIGNING_KEY } from "./constants.js";
 import { LabelerServer } from "@skyware/labeler";
 import { resolveIdentifier } from "./identifier.js";
+import { findRepoLabel, getActiveLabels } from "./user-labels.js";
 
 const log = (msg: string, ...args: unknown[]) =>
   console.log(`[${new Date().toISOString()}] [labeler] ${msg}`, ...args);
@@ -33,11 +34,6 @@ interface Label {
   description: string;
 }
 
-interface LabelRow {
-  val: string;
-  neg: boolean | number;
-}
-
 /** Make sure a repo has a label definition, and get its identifier */
 async function createLabel({ name, description }: Label) {
   const currentLabels = (await getLabelerLabelDefinitions(credentials)) || [];
@@ -64,22 +60,20 @@ async function createLabel({ name, description }: Label) {
   return identifier;
 }
 
-export const addUserLabel = async (did: string, label: Label) => {
-  // Get the current labels for the did
+async function getUserLabels(did: string) {
   const result = await server.db.execute({
     sql: "SELECT * FROM labels WHERE uri = ?",
     args: [did],
   });
-  const rows = result.rows as unknown as LabelRow[];
 
+  return getActiveLabels(
+    result.rows as unknown as Parameters<typeof getActiveLabels>[0]
+  );
+}
+
+export const addUserLabel = async (did: string, label: Label) => {
+  const labels = await getUserLabels(did);
   const identifier = await createLabel(label);
-
-  // make a set of the current labels
-  const labels = rows.reduce((set, label) => {
-    if (!label.neg) set.add(label.val);
-    else set.delete(label.val);
-    return set;
-  }, new Set<string>());
 
   try {
     if (labels.size < MAXLABELS) {
@@ -96,25 +90,40 @@ export const addUserLabel = async (did: string, label: Label) => {
 };
 
 export const clearUserLabels = async (did: string) => {
-  // Get the current labels for the did
-  const result = await server.db.execute({
-    sql: "SELECT * FROM labels WHERE uri = ?",
-    args: [did],
-  });
-  const rows = result.rows as unknown as LabelRow[];
-
-  // make a set of the current labels
-  const labels = rows.reduce((set, label) => {
-    if (!label.neg) set.add(label.val);
-    else set.delete(label.val);
-    return set;
-  }, new Set<string>());
+  const labels = await getUserLabels(did);
 
   try {
     await server.createLabels({ uri: did }, { negate: [...labels] });
     log("Cleared", labels.size, "labels for", did);
   } catch (err) {
     log("Failed to clear labels:", err);
+  }
+};
+
+export type RemoveResult =
+  | { status: "removed"; name: string }
+  | { status: "not-found"; names: string[] }
+  | { status: "error" };
+
+export const removeUserLabel = async (
+  did: string,
+  repoName: string
+): Promise<RemoveResult> => {
+  try {
+    const labels = await getUserLabels(did);
+    const definitions = (await getLabelerLabelDefinitions(credentials)) || [];
+    const { match, names } = findRepoLabel(repoName, labels, definitions);
+
+    if (!match) {
+      return { status: "not-found", names };
+    }
+
+    await server.createLabels({ uri: did }, { negate: [match.identifier] });
+    log("Removed", match.identifier, "from", did);
+    return { status: "removed", name: match.name };
+  } catch (err) {
+    log("Failed to remove label:", err);
+    return { status: "error" };
   }
 };
 

@@ -20,6 +20,7 @@ import {
   addUserLabel,
   clearUserLabels,
   getStoredSession,
+  removeUserLabel,
   setStoredSession,
 } from "./label-server.js";
 import { COUNT_COMMITS, DID, HANDLE } from "./constants.js";
@@ -293,10 +294,43 @@ async function addRepoLabelForUser(
     log("Label limit reached for", message.senderDid, "- already has 4 labels");
     await conversation.sendMessage({
       text: dedent`
-        You're at the limit of 4 labels! Please /reset if you want to add more.
+        You're at the limit of 4 labels! Send "remove: your-username/your-repo" to remove one, or /reset to clear them all.
 
         > Note: Really only 2 labels looks aesthetically pleasing, don't flex too hard.
       `,
+    });
+  }
+}
+
+async function removeRepoLabelForUser(
+  message: ChatMessage,
+  conversation: Conversation
+) {
+  const repoName = (message.text.split(":")[1] || "").trim();
+
+  if (!repoName) {
+    await conversation.sendMessage({
+      text: 'Which repo? Send "remove: your-username/your-repo".',
+    });
+    return;
+  }
+
+  log("Removing label", repoName, "for", message.senderDid);
+  const result = await removeUserLabel(message.senderDid, repoName);
+
+  if (result.status === "removed") {
+    await conversation.sendMessage({
+      text: `Removed the label for ${result.name}. It may take a few minutes for the change to be reflected.`,
+    });
+  } else if (result.status === "not-found") {
+    await conversation.sendMessage({
+      text: result.names.length
+        ? `You don't have a label for ${repoName}. Your labels: ${result.names.join(", ")}`
+        : "You don't have any labels to remove.",
+    });
+  } else {
+    await conversation.sendMessage({
+      text: "Something went wrong removing the label. Please try again.",
     });
   }
 }
@@ -317,6 +351,8 @@ bot.on("message", async (message: ChatMessage) => {
     await verifyUser(message, conversation);
   } else if (message.text.match(/^repo:/i)) {
     await addRepoLabelForUser(message, conversation);
+  } else if (message.text.match(/^remove:/i)) {
+    await removeRepoLabelForUser(message, conversation);
   } else if (message.text.trim().match(/^\/reset$/i)) {
     log("Resetting labels for", message.senderDid);
     await clearUserLabels(message.senderDid);
@@ -331,6 +367,7 @@ bot.on("message", async (message: ChatMessage) => {
 
           - "github: your-username" to verify your GitHub account
           - "repo: your-username/your-repo" to add a label to your repo
+          - "remove: your-username/your-repo" to remove a repo's label
           - "/reset" to clear all labels
           - "/help" to see these commands
 
